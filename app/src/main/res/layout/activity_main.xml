@@ -62,7 +62,7 @@
                         android:layout_height="200dp"
                         android:layout_marginTop="10dp"
                         android:background="#111111"
-                        android:contentDescription="后置摄像头手部识别预览"
+                        android:contentDescription="摄像头手部识别预览"
                         android:scaleType="fitCenter" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
@@ -176,15 +176,23 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="2. 后置摄像头坐标适配"
+                        android:text="2. 摄像头与坐标适配"
                         android:textAppearance="?attr/textAppearanceTitleMedium"
                         android:textStyle="bold" />
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/switchFrontCamera"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:checked="false"
+                        android:text="改用前置摄像头（修改后请重新启动服务）" />
 
                     <com.google.android.material.materialswitch.MaterialSwitch
                         android:id="@+id/switchMirrorX"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
+                        android:layout_marginTop="4dp"
                         android:checked="false"
                         android:text="水平镜像 X 轴（若左右移动方向相反请开启）" />
 
@@ -251,7 +259,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="56dp"
                 android:layout_marginTop="24dp"
-                android:text="启动后置手追鼠标"
+                android:text="启动手追鼠标"
                 android:textSize="16sp" />
 
         </LinearLayout>

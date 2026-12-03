@@ -84,6 +84,11 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
+        binding.switchFrontCamera.isChecked = prefs.useFrontCamera
+        binding.switchFrontCamera.setOnCheckedChangeListener { _, isChecked ->
+            prefs.useFrontCamera = isChecked
+        }
+
         binding.switchMirrorX.isChecked = prefs.mirrorX
         binding.switchMirrorX.setOnCheckedChangeListener { _, isChecked ->
             prefs.mirrorX = isChecked
@@ -162,9 +167,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshServiceButton() {
         binding.btnToggleService.text = if (HandTrackingService.isRunning) {
-            "停止后置手追鼠标"
+            "停止手追鼠标"
         } else {
-            "启动后置手追鼠标"
+            "启动手追鼠标"
         }
     }
 }

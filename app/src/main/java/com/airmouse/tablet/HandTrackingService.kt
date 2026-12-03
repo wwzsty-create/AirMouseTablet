@@ -7,20 +7,21 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.SurfaceTexture
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
-import android.view.Surface
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -33,6 +34,7 @@ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -47,12 +49,16 @@ class HandTrackingService : LifecycleService() {
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var cursorOverlay: CursorOverlayManager
     private lateinit var gestureEngine: CursorGestureEngine
+    private lateinit var prefs: TrackingPreferences
     private var handLandmarker: HandLandmarker? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var lastPreviewEmitMs = 0L
 
     @Volatile
     private var latestOrientedBitmap: Bitmap? = null
+
+    @Volatile
+    private var lastAvgLuma: Int = -1
 
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.GREEN
@@ -62,7 +68,8 @@ class HandTrackingService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
-        _debugState.value = TrackingDebugState("正在初始化模型与后置摄像头...")
+        prefs = TrackingPreferences(this)
+        _debugState.value = TrackingDebugState("正在初始化模型与摄像头...")
         cameraExecutor = Executors.newSingleThreadExecutor()
         cursorOverlay = CursorOverlayManager(this)
 
@@ -70,13 +77,13 @@ class HandTrackingService : LifecycleService() {
         gestureEngine = CursorGestureEngine(
             screenWidth = metrics.widthPixels,
             screenHeight = metrics.heightPixels,
-            prefs = TrackingPreferences(this)
+            prefs = prefs
         )
 
         startForegroundWithNotification()
         cursorOverlay.show()
         initHandLandmarker()
-        startRearCamera()
+        startCamera()
     }
 
     override fun onDestroy() {
@@ -107,8 +114,8 @@ class HandTrackingService : LifecycleService() {
         )
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("后置手追鼠标正在运行")
-            .setContentText("正在使用后置摄像头追踪手势控制屏幕光标")
+            .setContentTitle("手追鼠标正在运行")
+            .setContentText("正在使用摄像头追踪手势控制屏幕光标")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentIntent(openAppIntent)
             .setOngoing(true)
@@ -155,34 +162,19 @@ class HandTrackingService : LifecycleService() {
         }
     }
 
-    private fun startRearCamera() {
+    private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             try {
                 val provider = providerFuture.get()
                 cameraProvider = provider
 
-                // Bind an offscreen Preview surface so Camera2 ISP/auto-exposure activates on all tablets
-                val preview = Preview.Builder()
-                    .setTargetResolution(Size(640, 480))
-                    .build()
-                    .apply {
-                        setSurfaceProvider { request ->
-                            val st = SurfaceTexture(0).apply {
-                                setDefaultBufferSize(
-                                    request.resolution.width,
-                                    request.resolution.height
-                                )
-                            }
-                            val surface = Surface(st)
-                            request.provideSurface(surface, cameraExecutor) {
-                                surface.release()
-                                st.release()
-                            }
-                        }
-                    }
+                val selector = if (prefs.useFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
 
-                // Use universal YUV_420_888 format; ImageProxy.toBitmap() converts it cleanly
                 val analysis = ImageAnalysis.Builder()
                     .setTargetResolution(Size(640, 480))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -194,14 +186,9 @@ class HandTrackingService : LifecycleService() {
                 }
 
                 provider.unbindAll()
-                provider.bindToLifecycle(
-                    this,
-                    CameraSelector.DEFAULT_BACK_CAMERA,
-                    preview,
-                    analysis
-                )
+                provider.bindToLifecycle(this, selector, analysis)
                 _debugState.value = _debugState.value.copy(
-                    statusText = "后置摄像头已开启，请将手掌置于镜头前 25–60 cm"
+                    statusText = "摄像头已开启，等待首帧图像..."
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "Camera start failed", e)
@@ -213,7 +200,9 @@ class HandTrackingService : LifecycleService() {
     private fun processFrame(imageProxy: ImageProxy) {
         try {
             val landmarker = handLandmarker ?: return
-            val rawBitmap = imageProxy.toBitmap()
+            val (rawBitmap, avgLuma) = yuv420ToBitmapAndLuma(imageProxy)
+            lastAvgLuma = avgLuma
+
             val rotation = imageProxy.imageInfo.rotationDegrees
             val orientedBitmap = if (rotation != 0) {
                 val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
@@ -237,6 +226,56 @@ class HandTrackingService : LifecycleService() {
         }
     }
 
+    private fun yuv420ToBitmapAndLuma(image: ImageProxy): Pair<Bitmap, Int> {
+        val yBuffer = image.planes[0].buffer
+        val uBuffer = image.planes[1].buffer
+        val vBuffer = image.planes[2].buffer
+        yBuffer.rewind()
+        uBuffer.rewind()
+        vBuffer.rewind()
+
+        val width = image.width
+        val height = image.height
+        val yRowStride = image.planes[0].rowStride
+        val uvRowStride = image.planes[1].rowStride
+        val uvPixelStride = image.planes[1].pixelStride
+
+        val nv21 = ByteArray(width * height * 3 / 2)
+        var lumaSum = 0L
+        var lumaCount = 0
+
+        var pos = 0
+        for (row in 0 until height) {
+            yBuffer.position(row * yRowStride)
+            yBuffer.get(nv21, pos, width)
+            if (row % 8 == 0) {
+                for (col in 0 until width step 8) {
+                    lumaSum += (nv21[pos + col].toInt() and 0xFF)
+                    lumaCount++
+                }
+            }
+            pos += width
+        }
+
+        val uvHeight = height / 2
+        val uvWidth = width / 2
+        for (row in 0 until uvHeight) {
+            for (col in 0 until uvWidth) {
+                val offset = row * uvRowStride + col * uvPixelStride
+                nv21[pos++] = vBuffer.get(offset)
+                nv21[pos++] = uBuffer.get(offset)
+            }
+        }
+
+        val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
+        val out = ByteArrayOutputStream()
+        yuvImage.compressToJpeg(Rect(0, 0, width, height), 80, out)
+        val bytes = out.toByteArray()
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        val avgLuma = if (lumaCount > 0) (lumaSum / lumaCount).toInt() else 0
+        return bitmap to avgLuma
+    }
+
     private fun onHandResult(result: HandLandmarkerResult, @Suppress("UNUSED_PARAMETER") input: Any) {
         val landmarks = result.landmarks().firstOrNull()
         val accessibility = AirMouseAccessibilityService.instance
@@ -246,8 +285,9 @@ class HandTrackingService : LifecycleService() {
             gestureEngine.resetIfHandLost(accessibility)
             if (now - lastPreviewEmitMs > 120L) {
                 lastPreviewEmitMs = now
+                val lumaNote = if (lastAvgLuma == 0) " · 亮度:0(系统可能禁用了后台摄像头或镜头被遮挡)" else " · 亮度:$lastAvgLuma"
                 _debugState.value = TrackingDebugState(
-                    statusText = "运行中 · 未检测到手掌（请露出完整手掌并保持 25–60 cm）",
+                    statusText = "运行中 · 未检测到手掌$lumaNote",
                     handDetected = false,
                     previewBitmap = makePreviewBitmap(latestOrientedBitmap, null)
                 )
@@ -269,7 +309,7 @@ class HandTrackingService : LifecycleService() {
         if (now - lastPreviewEmitMs > 80L) {
             lastPreviewEmitMs = now
             _debugState.value = TrackingDebugState(
-                statusText = "运行中 · 已检测到手掌（${frameOutput.visualState.name}）",
+                statusText = "运行中 · 已检测到手掌（${frameOutput.visualState.name} · 亮度:$lastAvgLuma）",
                 handDetected = true,
                 previewBitmap = makePreviewBitmap(latestOrientedBitmap, landmarks)
             )
