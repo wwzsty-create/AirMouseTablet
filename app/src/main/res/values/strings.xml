@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">后置手追鼠标</string>
+    <string name="accessibility_service_label">后置手追鼠标控制服务</string>
+    <string name="accessibility_service_description">接收后置摄像头手势识别坐标，在屏幕上执行左键点击、长按（右键菜单）、按住拖动和返回操作。</string>
+</resources>
