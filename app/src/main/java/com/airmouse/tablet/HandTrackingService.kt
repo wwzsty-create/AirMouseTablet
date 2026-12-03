@@ -11,13 +11,16 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
+import android.view.Surface
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -124,7 +127,6 @@ class HandTrackingService : LifecycleService() {
 
     private fun initHandLandmarker() {
         try {
-            // Use CPU delegate by default for maximum compatibility in background services
             val baseOptions = BaseOptions.builder()
                 .setModelAssetPath("hand_landmarker.task")
                 .setDelegate(Delegate.CPU)
@@ -160,10 +162,31 @@ class HandTrackingService : LifecycleService() {
                 val provider = providerFuture.get()
                 cameraProvider = provider
 
+                // Bind an offscreen Preview surface so Camera2 ISP/auto-exposure activates on all tablets
+                val preview = Preview.Builder()
+                    .setTargetResolution(Size(640, 480))
+                    .build()
+                    .apply {
+                        setSurfaceProvider { request ->
+                            val st = SurfaceTexture(0).apply {
+                                setDefaultBufferSize(
+                                    request.resolution.width,
+                                    request.resolution.height
+                                )
+                            }
+                            val surface = Surface(st)
+                            request.provideSurface(surface, cameraExecutor) {
+                                surface.release()
+                                st.release()
+                            }
+                        }
+                    }
+
+                // Use universal YUV_420_888 format; ImageProxy.toBitmap() converts it cleanly
                 val analysis = ImageAnalysis.Builder()
                     .setTargetResolution(Size(640, 480))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .build()
 
                 analysis.setAnalyzer(cameraExecutor) { imageProxy ->
@@ -174,6 +197,7 @@ class HandTrackingService : LifecycleService() {
                 provider.bindToLifecycle(
                     this,
                     CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
                     analysis
                 )
                 _debugState.value = _debugState.value.copy(
@@ -189,7 +213,6 @@ class HandTrackingService : LifecycleService() {
     private fun processFrame(imageProxy: ImageProxy) {
         try {
             val landmarker = handLandmarker ?: return
-            // CameraX toBitmap() properly handles rowStride padding on all devices
             val rawBitmap = imageProxy.toBitmap()
             val rotation = imageProxy.imageInfo.rotationDegrees
             val orientedBitmap = if (rotation != 0) {
