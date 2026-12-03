@@ -7,14 +7,9 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ImageFormat
-import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Rect
-import android.graphics.YuvImage
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -34,7 +29,6 @@ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -52,10 +46,13 @@ class HandTrackingService : LifecycleService() {
     private lateinit var prefs: TrackingPreferences
     private var handLandmarker: HandLandmarker? = null
     private var cameraProvider: ProcessCameraProvider? = null
+
+    private var lastInferenceMs = 0L
     private var lastPreviewEmitMs = 0L
 
-    @Volatile
-    private var latestOrientedBitmap: Bitmap? = null
+    // Reusable buffers to eliminate per-frame GC allocations and reduce heat
+    private var reusablePixels: IntArray? = null
+    private var reusableBitmap: Bitmap? = null
 
     @Volatile
     private var lastAvgLuma: Int = -1
@@ -133,10 +130,19 @@ class HandTrackingService : LifecycleService() {
     }
 
     private fun initHandLandmarker() {
-        try {
+        // Prefer Adreno GPU delegate on Snapdragon 6 Gen 1 to offload CPU & reduce heat,
+        // with automatic fallback to CPU if unavailable.
+        handLandmarker = createLandmarker(Delegate.GPU) ?: createLandmarker(Delegate.CPU)
+        if (handLandmarker == null) {
+            _debugState.value = TrackingDebugState("模型加载失败")
+        }
+    }
+
+    private fun createLandmarker(delegate: Delegate): HandLandmarker? {
+        return try {
             val baseOptions = BaseOptions.builder()
                 .setModelAssetPath("hand_landmarker.task")
-                .setDelegate(Delegate.CPU)
+                .setDelegate(delegate)
                 .build()
 
             val options = HandLandmarker.HandLandmarkerOptions.builder()
@@ -148,17 +154,18 @@ class HandTrackingService : LifecycleService() {
                 .setMinTrackingConfidence(0.45f)
                 .setResultListener(::onHandResult)
                 .setErrorListener { error ->
-                    Log.e(TAG, "MediaPipe error: ${error.message}")
-                    _debugState.value = _debugState.value.copy(
-                        statusText = "识别出错：${error.message}"
-                    )
+                    Log.e(TAG, "MediaPipe ($delegate) error: ${error.message}")
+                    if (delegate == Delegate.GPU) {
+                        handLandmarker?.close()
+                        handLandmarker = createLandmarker(Delegate.CPU)
+                    }
                 }
                 .build()
 
-            handLandmarker = HandLandmarker.createFromOptions(this, options)
+            HandLandmarker.createFromOptions(this, options)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to init HandLandmarker", e)
-            _debugState.value = TrackingDebugState("模型加载失败：${e.message}")
+            Log.w(TAG, "Failed to init HandLandmarker with $delegate", e)
+            null
         }
     }
 
@@ -175,8 +182,10 @@ class HandTrackingService : LifecycleService() {
                     CameraSelector.DEFAULT_BACK_CAMERA
                 }
 
+                // 480x360 is optimal: MediaPipe resizes to 224x224 internally,
+                // so lower capture resolution cuts CPU/heat dramatically.
                 val analysis = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(640, 480))
+                    .setTargetResolution(Size(480, 360))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .build()
@@ -199,81 +208,100 @@ class HandTrackingService : LifecycleService() {
 
     private fun processFrame(imageProxy: ImageProxy) {
         try {
-            val landmarker = handLandmarker ?: return
-            val (rawBitmap, avgLuma) = yuv420ToBitmapAndLuma(imageProxy)
-            lastAvgLuma = avgLuma
-
-            val rotation = imageProxy.imageInfo.rotationDegrees
-            val orientedBitmap = if (rotation != 0) {
-                val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-                Bitmap.createBitmap(
-                    rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true
-                ).also { rawBitmap.recycle() }
-            } else {
-                rawBitmap
+            val now = SystemClock.uptimeMillis()
+            // Cap inference at ~20 FPS (48ms interval) to prevent thermal throttling
+            if (now - lastInferenceMs < MIN_FRAME_INTERVAL_MS) {
+                return
             }
+            val landmarker = handLandmarker ?: return
+            lastInferenceMs = now
 
-            latestOrientedBitmap = orientedBitmap
-            val mpImage = BitmapImageBuilder(orientedBitmap).build()
-            landmarker.detectAsync(mpImage, SystemClock.uptimeMillis())
+            val bitmap = yuv420ToRotatedBitmapDirect(imageProxy)
+            val mpImage = BitmapImageBuilder(bitmap).build()
+            landmarker.detectAsync(mpImage, now)
         } catch (e: Exception) {
             Log.e(TAG, "Frame processing failed", e)
-            _debugState.value = _debugState.value.copy(
-                statusText = "图像处理异常：${e.message}"
-            )
         } finally {
             imageProxy.close()
         }
     }
 
-    private fun yuv420ToBitmapAndLuma(image: ImageProxy): Pair<Bitmap, Int> {
+    private fun yuv420ToRotatedBitmapDirect(image: ImageProxy): Bitmap {
+        val srcW = image.width
+        val srcH = image.height
+        val rotation = image.imageInfo.rotationDegrees
+
+        val dstW = if (rotation == 90 || rotation == 270) srcH else srcW
+        val dstH = if (rotation == 90 || rotation == 270) srcW else srcH
+
+        val totalPixels = dstW * dstH
+        var pixels = reusablePixels
+        if (pixels == null || pixels.size != totalPixels) {
+            pixels = IntArray(totalPixels)
+            reusablePixels = pixels
+        }
+
+        var bmp = reusableBitmap
+        if (bmp == null || bmp.width != dstW || bmp.height != dstH) {
+            bmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+            reusableBitmap = bmp
+        }
+
         val yBuffer = image.planes[0].buffer
         val uBuffer = image.planes[1].buffer
         val vBuffer = image.planes[2].buffer
-        yBuffer.rewind()
-        uBuffer.rewind()
-        vBuffer.rewind()
-
-        val width = image.width
-        val height = image.height
         val yRowStride = image.planes[0].rowStride
         val uvRowStride = image.planes[1].rowStride
         val uvPixelStride = image.planes[1].pixelStride
 
-        val nv21 = ByteArray(width * height * 3 / 2)
         var lumaSum = 0L
         var lumaCount = 0
 
-        var pos = 0
-        for (row in 0 until height) {
-            yBuffer.position(row * yRowStride)
-            yBuffer.get(nv21, pos, width)
-            if (row % 8 == 0) {
-                for (col in 0 until width step 8) {
-                    lumaSum += (nv21[pos + col].toInt() and 0xFF)
+        for (sy in 0 until srcH) {
+            val yRowOffset = sy * yRowStride
+            val uvRowOffset = (sy shr 1) * uvRowStride
+            for (sx in 0 until srcW) {
+                val yVal = yBuffer.get(yRowOffset + sx).toInt() and 0xFF
+                if ((sy and 7) == 0 && (sx and 7) == 0) {
+                    lumaSum += yVal
                     lumaCount++
                 }
+                val uvOffset = uvRowOffset + (sx shr 1) * uvPixelStride
+                val uVal = (uBuffer.get(uvOffset).toInt() and 0xFF) - 128
+                val vVal = (vBuffer.get(uvOffset).toInt() and 0xFF) - 128
+
+                val y1192 = 1192 * (yVal - 16).coerceAtLeast(0)
+                val r = ((y1192 + 1634 * vVal) shr 10).coerceIn(0, 255)
+                val g = ((y1192 - 833 * vVal - 400 * uVal) shr 10).coerceIn(0, 255)
+                val b = ((y1192 + 2066 * uVal) shr 10).coerceIn(0, 255)
+
+                val dx: Int
+                val dy: Int
+                when (rotation) {
+                    90 -> {
+                        dx = srcH - 1 - sy
+                        dy = sx
+                    }
+                    180 -> {
+                        dx = srcW - 1 - sx
+                        dy = srcH - 1 - sy
+                    }
+                    270 -> {
+                        dx = sy
+                        dy = srcW - 1 - sx
+                    }
+                    else -> {
+                        dx = sx
+                        dy = sy
+                    }
+                }
+                pixels[dy * dstW + dx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
-            pos += width
         }
 
-        val uvHeight = height / 2
-        val uvWidth = width / 2
-        for (row in 0 until uvHeight) {
-            for (col in 0 until uvWidth) {
-                val offset = row * uvRowStride + col * uvPixelStride
-                nv21[pos++] = vBuffer.get(offset)
-                nv21[pos++] = uBuffer.get(offset)
-            }
-        }
-
-        val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-        val out = ByteArrayOutputStream()
-        yuvImage.compressToJpeg(Rect(0, 0, width, height), 80, out)
-        val bytes = out.toByteArray()
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        val avgLuma = if (lumaCount > 0) (lumaSum / lumaCount).toInt() else 0
-        return bitmap to avgLuma
+        lastAvgLuma = if (lumaCount > 0) (lumaSum / lumaCount).toInt() else 0
+        bmp.setPixels(pixels, 0, dstW, 0, 0, dstW, dstH)
+        return bmp
     }
 
     private fun onHandResult(result: HandLandmarkerResult, @Suppress("UNUSED_PARAMETER") input: Any) {
@@ -283,13 +311,12 @@ class HandTrackingService : LifecycleService() {
 
         if (landmarks == null) {
             gestureEngine.resetIfHandLost(accessibility)
-            if (now - lastPreviewEmitMs > 120L) {
+            if (showPreview && now - lastPreviewEmitMs > 150L) {
                 lastPreviewEmitMs = now
-                val lumaNote = if (lastAvgLuma == 0) " · 亮度:0(系统可能禁用了后台摄像头或镜头被遮挡)" else " · 亮度:$lastAvgLuma"
                 _debugState.value = TrackingDebugState(
-                    statusText = "运行中 · 未检测到手掌$lumaNote",
+                    statusText = "运行中 · 未检测到手掌（亮度:$lastAvgLuma）",
                     handDetected = false,
-                    previewBitmap = makePreviewBitmap(latestOrientedBitmap, null)
+                    previewBitmap = makePreviewBitmap(reusableBitmap, null)
                 )
             }
             return
@@ -306,12 +333,12 @@ class HandTrackingService : LifecycleService() {
             state = frameOutput.visualState
         )
 
-        if (now - lastPreviewEmitMs > 80L) {
+        if (showPreview && now - lastPreviewEmitMs > 100L) {
             lastPreviewEmitMs = now
             _debugState.value = TrackingDebugState(
-                statusText = "运行中 · 已检测到手掌（${frameOutput.visualState.name} · 亮度:$lastAvgLuma）",
+                statusText = "运行中 · 已检测到手掌（${frameOutput.visualState.name}）",
                 handDetected = true,
-                previewBitmap = makePreviewBitmap(latestOrientedBitmap, landmarks)
+                previewBitmap = makePreviewBitmap(reusableBitmap, landmarks)
             )
         }
     }
@@ -321,7 +348,7 @@ class HandTrackingService : LifecycleService() {
         landmarks: List<com.google.mediapipe.tasks.components.containers.NormalizedLandmark>?
     ): Bitmap? {
         if (!showPreview || src == null || src.isRecycled) return null
-        val scale = 0.4f
+        val scale = 0.5f
         val w = (src.width * scale).toInt().coerceAtLeast(1)
         val h = (src.height * scale).toInt().coerceAtLeast(1)
         val preview = Bitmap.createScaledBitmap(src, w, h, false)
@@ -338,6 +365,7 @@ class HandTrackingService : LifecycleService() {
         private const val TAG = "HandTrackingService"
         private const val CHANNEL_ID = "air_mouse_tracking_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val MIN_FRAME_INTERVAL_MS = 48L
 
         @Volatile
         var isRunning: Boolean = false
