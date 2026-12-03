@@ -34,11 +34,44 @@
                 android:textAppearance="?attr/textAppearanceBodyMedium"
                 android:textColor="?attr/colorOnSurfaceVariant" />
 
+            <!-- 实时调试预览卡片 -->
+            <com.google.android.material.card.MaterialCardView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                app:cardCornerRadius="16dp"
+                app:strokeWidth="1dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:padding="16dp">
+
+                    <TextView
+                        android:id="@+id/tvTrackingStatus"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="识别状态：未启动"
+                        android:textAppearance="?attr/textAppearanceBodyMedium"
+                        android:textStyle="bold" />
+
+                    <ImageView
+                        android:id="@+id/ivCameraPreview"
+                        android:layout_width="match_parent"
+                        android:layout_height="200dp"
+                        android:layout_marginTop="10dp"
+                        android:background="#111111"
+                        android:contentDescription="后置摄像头手部识别预览"
+                        android:scaleType="fitCenter" />
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
             <!-- 权限检查卡片 -->
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="20dp"
+                android:layout_marginTop="16dp"
                 app:cardCornerRadius="16dp"
                 app:strokeWidth="1dp">
 
@@ -208,7 +241,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
                         android:lineSpacingExtra="6dp"
-                        android:text="• 移动光标：伸出食指移动\n• 点击左键：拇指 + 食指轻捏后迅速松开\n• 按住拖动：拇指 + 食指捏住不放并移动（光标变橙色），松开结束拖动\n• 点击右键（长按菜单）：拇指 + 中指捏合（光标变紫色）\n• 点击返回：拇指 + 无名指捏合（光标变绿色）"
+                        android:text="• 移动光标：伸出食指移动（需露出完整手掌，距镜头 25–60 cm）\n• 点击左键：拇指 + 食指轻捏后迅速松开\n• 按住拖动：拇指 + 食指捏住不放并移动（光标变橙色），松开结束拖动\n• 点击右键（长按菜单）：拇指 + 中指捏合（光标变紫色）\n• 点击返回：拇指 + 无名指捏合（光标变绿色）"
                         android:textAppearance="?attr/textAppearanceBodyMedium" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>

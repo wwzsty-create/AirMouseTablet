@@ -11,7 +11,11 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.airmouse.tablet.databinding.ActivityMainBinding
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
@@ -31,12 +35,32 @@ class MainActivity : AppCompatActivity() {
 
         prefs = TrackingPreferences(this)
         setupControls()
+        observeDebugState()
     }
 
     override fun onResume() {
         super.onResume()
+        HandTrackingService.showPreview = true
         refreshPermissionStatus()
         refreshServiceButton()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        HandTrackingService.showPreview = false
+    }
+
+    private fun observeDebugState() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                HandTrackingService.debugState.collect { state ->
+                    binding.tvTrackingStatus.text = "识别状态：${state.statusText}"
+                    state.previewBitmap?.let { bmp ->
+                        binding.ivCameraPreview.setImageBitmap(bmp)
+                    }
+                }
+            }
+        }
     }
 
     private fun setupControls() {
